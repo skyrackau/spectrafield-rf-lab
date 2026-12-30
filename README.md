@@ -4,8 +4,8 @@
 
 ## Direct APK Download (Samsung Galaxy S25)
 
-Download **`SpectraField-S25-v1.0.0.apk`** from the [Latest Release](https://github.com/skyrackau/spectrafield-rf-lab/releases/latest):
-- **Direct APK URL:** `https://github.com/skyrackau/spectrafield-rf-lab/releases/download/v1.0.0/SpectraField-S25-v1.0.0.apk`
+Download **`SpectraField-S25-v1.0.0.apk`** directly:
+- **Direct 1-Tap APK Download:** [SpectraField-S25-v1.0.0.apk](https://github.com/skyrackau/spectrafield-rf-lab/raw/main/dist/SpectraField-S25-v1.0.0.apk)
 - **SHA-256:** `6983e873e284d5548237cbe6a47743567024f9fa9a4a83ae00327d329b01e311`
 - **Signing & Alignment:** APK Signature Scheme `v1 + v2 + v3`, 16 KB ELF & `zipalign -P 16` page-aligned, `targetSdk = 35`.
 
