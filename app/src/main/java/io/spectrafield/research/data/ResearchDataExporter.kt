@@ -6,6 +6,7 @@ import androidx.core.content.FileProvider
 import io.spectrafield.research.BuildConfig
 import io.spectrafield.research.model.FullSessionExportBundle
 import io.spectrafield.research.model.HardwareDiagnostics
+import io.spectrafield.research.model.RoamingBreadcrumb
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.SimpleDateFormat
@@ -13,11 +14,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
-/**
- * Exports publication-ready scientific research datasets (full JSON bundle including
- * reconstructed 2D tomography/Gaussian-Process matrices, or tidy flat CSV tables
- * for immediate pandas / R / MATLAB ingestion) via Android FileProvider.
- */
 object ResearchDataExporter {
 
     private val prettyJson = Json {
@@ -28,7 +24,8 @@ object ResearchDataExporter {
     fun exportAndShareJson(
         context: Context,
         bundle: LoadedSessionBundle,
-        hardware: HardwareDiagnostics
+        hardware: HardwareDiagnostics,
+        roamingTrail: List<RoamingBreadcrumb> = emptyList()
     ) {
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
         val safeTitle = bundle.session.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(28)
@@ -44,7 +41,8 @@ object ResearchDataExporter {
             session = bundle.session,
             poses = bundle.poses,
             rfObservations = bundle.observations,
-            tomographyResult = bundle.tomographyResult
+            tomographyResult = bundle.tomographyResult,
+            roamingTrailSample = roamingTrail.takeLast(1000)
         )
         file.writeText(prettyJson.encodeToString(FullSessionExportBundle.serializer(), payload))
         shareFile(context, file, "application/json", "Export Scientific JSON Bundle")
@@ -62,6 +60,7 @@ object ResearchDataExporter {
         file.bufferedWriter().use { out ->
             out.appendLine(
                 "timestamp_ms,pose_id,raw_x_m,raw_y_m,raw_z_m,slam_x_m,slam_y_m,heading_rad,pressure_hpa," +
+                    "latitude,longitude,gps_acc_m,speed_mps,mobility_state," +
                     "emitter_id,label,protocol,frequency_mhz,channel_width_mhz,standard,rssi_dbm,tx_power_dbm,rtt_distance_m,rtt_std_m,is_connected"
             )
             for (o in bundle.observations) {
@@ -79,6 +78,11 @@ object ResearchDataExporter {
                         "%.4f".format(Locale.US, p?.slamY ?: 0.0),
                         "%.4f".format(Locale.US, p?.headingRad ?: 0.0),
                         p?.pressureHpa?.let { "%.2f".format(Locale.US, it) } ?: "",
+                        p?.latitude?.let { "%.7f".format(Locale.US, it) } ?: "",
+                        p?.longitude?.let { "%.7f".format(Locale.US, it) } ?: "",
+                        p?.gpsAccuracyMeters?.let { "%.1f".format(Locale.US, it) } ?: "",
+                        p?.speedMps?.let { "%.2f".format(Locale.US, it) } ?: "",
+                        p?.mobilityState?.name ?: "",
                         o.emitterId,
                         safeLabel,
                         o.protocol.name,
@@ -94,7 +98,7 @@ object ResearchDataExporter {
                 )
             }
         }
-        shareFile(context, file, "text/csv", "Export Tidy RF + Trajectory CSV")
+        shareFile(context, file, "text/csv", "Export Tidy RF + GNSS Trajectory CSV")
     }
 
     private fun shareFile(context: Context, file: File, mimeType: String, chooserTitle: String) {

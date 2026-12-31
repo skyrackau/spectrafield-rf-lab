@@ -14,7 +14,11 @@ import io.spectrafield.research.hardware.LiveRfSnapshot
 import io.spectrafield.research.model.ComputeProgressState
 import io.spectrafield.research.model.HardwareDiagnostics
 import io.spectrafield.research.model.ResearchSession
+import io.spectrafield.research.model.RoamingBreadcrumb
+import io.spectrafield.research.model.SessionKind
 import io.spectrafield.research.model.TrajectoryPose
+import io.spectrafield.research.science.RoamingStatusSnapshot
+import io.spectrafield.research.science.RoamingZoneManager
 import io.spectrafield.research.science.SyntheticFloorplanBenchmark
 import io.spectrafield.research.service.FieldCaptureService
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +43,11 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
     private val rf = app.rfCollector
     private val coordinator = app.computeCoordinator
 
+    private val roamingManager = RoamingZoneManager(
+        database = db,
+        onResetLocalZoneFrame = { rx, ry -> pdr.resetLocalZoneFrame(rx, ry) }
+    )
+
     val inertialState: StateFlow<LiveInertialState> = pdr.state
     val rfSnapshot: StateFlow<LiveRfSnapshot> = rf.snapshot
     val computeProgress: StateFlow<ComputeProgressState> = coordinator.progress
@@ -54,8 +63,17 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedBundle = MutableStateFlow<LoadedSessionBundle?>(null)
     val selectedBundle: StateFlow<LoadedSessionBundle?> = _selectedBundle.asStateFlow()
 
-    private val _isRecordingSurvey = MutableStateFlow(false)
-    val isRecordingSurvey: StateFlow<Boolean> = _isRecordingSurvey.asStateFlow()
+    private val _roamingTrail = MutableStateFlow<List<RoamingBreadcrumb>>(emptyList())
+    val roamingTrail: StateFlow<List<RoamingBreadcrumb>> = _roamingTrail.asStateFlow()
+
+    private val _roamingStatus = MutableStateFlow(RoamingStatusSnapshot())
+    val roamingStatus: StateFlow<RoamingStatusSnapshot> = _roamingStatus.asStateFlow()
+
+    private val _isEverywhereRoaming = MutableStateFlow(false)
+    val isEverywhereRoaming: StateFlow<Boolean> = _isEverywhereRoaming.asStateFlow()
+
+    private val _isRecordingManualSurvey = MutableStateFlow(false)
+    val isRecordingManualSurvey: StateFlow<Boolean> = _isRecordingManualSurvey.asStateFlow()
 
     private val _activeSurveyPoses = MutableStateFlow<List<TrajectoryPose>>(emptyList())
     val activeSurveyPoses: StateFlow<List<TrajectoryPose>> = _activeSurveyPoses.asStateFlow()
@@ -63,23 +81,25 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeSurveyObsCount = MutableStateFlow(0)
     val activeSurveyObsCount: StateFlow<Int> = _activeSurveyObsCount.asStateFlow()
 
-    private var activeSurveySessionId: String? = null
-    private var nextPoseId: Int = 0
-    private var autoTimedSampleJob: Job? = null
+    private var activeManualSessionId: String? = null
+    private var nextManualPoseId: Int = 0
+    private var backgroundLoopJob: Job? = null
 
     init {
         rf.stillnessScoreProvider = { pdr.state.value.stillnessScore }
-        rf.currentPoseIdProvider = { (nextPoseId - 1).coerceAtLeast(0) }
+        rf.currentPoseIdProvider = { (nextManualPoseId - 1).coerceAtLeast(0) }
 
-        refreshSessionsAndSelectInitial()
+        refreshSessionsAndTrail()
 
-        // Periodic 1.5s hardware & thermal telemetry refresh
         viewModelScope.launch(Dispatchers.Default) {
             while (isActive) {
                 val snap = rf.snapshot.value
+                val imu = pdr.state.value
                 _hardware.value = hwProbe.snapshot(
                     measuredScanIntervalSec = snap.measuredScanIntervalSec,
-                    blePacketsPerSec = snap.blePacketsPerSec
+                    blePacketsPerSec = snap.blePacketsPerSec,
+                    gpsFixActive = imu.latitude != null,
+                    gpsAccuracyMeters = imu.gpsAccuracyMeters
                 )
                 delay(1500L)
             }
@@ -88,24 +108,22 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startPassiveLiveTelemetry() {
         pdr.start(resetOrigin = false)
-        rf.start(activeSurveySessionId ?: "ambient_monitor")
+        rf.start(activeManualSessionId ?: "ambient_monitor")
     }
 
-    private fun refreshSessionsAndSelectInitial() {
+    private fun refreshSessionsAndTrail(preferSelectId: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val all = db.listSessions()
             _sessions.value = all
-            val currentId = _selectedBundle.value?.session?.sessionId
+            _roamingTrail.value = db.loadRecentRoamingTrail()
+
+            val currentId = preferSelectId ?: _selectedBundle.value?.session?.sessionId
             val targetId = if (currentId != null && all.any { it.sessionId == currentId }) {
                 currentId
             } else {
                 all.firstOrNull()?.sessionId
             }
-            if (targetId != null) {
-                _selectedBundle.value = db.loadSessionBundle(targetId)
-            } else {
-                _selectedBundle.value = null
-            }
+            _selectedBundle.value = targetId?.let { db.loadSessionBundle(it) }
         }
     }
 
@@ -115,123 +133,196 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun generateNewDigitalTwinBenchmark() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val ts = System.currentTimeMillis()
-            val seed = ts xor 0x525FL
-            val synth = SyntheticFloorplanBenchmark.generate(
-                sessionId = "digital_twin_$ts",
-                seed = seed
-            )
-            val fmt = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ts))
-            val titled = synth.session.copy(title = "Digital Twin Benchmark ($fmt)")
-            db.insertFullDataset(
-                session = titled,
-                poses = synth.poses,
-                observations = synth.observations,
-                syntheticWalls = synth.groundTruthWalls,
-                groundTruthEmitters = synth.groundTruthEmitters
-            )
-            val all = db.listSessions()
-            _sessions.value = all
-            _selectedBundle.value = db.loadSessionBundle(titled.sessionId)
+    // =========================================================================
+    // EVERYWHERE ROAMING MODE (All-Day Auto-Segmenting GNSS + IMU + RF Atlas)
+    // =========================================================================
+    fun startEverywhereRoaming() {
+        if (_isEverywhereRoaming.value) return
+        if (_isRecordingManualSurvey.value) stopFieldSurvey()
+
+        roamingManager.resetRuntimeState()
+        _isEverywhereRoaming.value = true
+        pdr.start(resetOrigin = true)
+        rf.start("everywhere_roaming")
+        FieldCaptureService.start(app, "Everywhere Roaming: Auto-Zone RF + GNSS Atlas")
+
+        val processTick = {
+            if (_isEverywhereRoaming.value) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    val liveObs = rf.capturePoseFingerprint(0)
+                    val status = roamingManager.processRoamingSample(
+                        imu = pdr.state.value,
+                        liveObservations = liveObs
+                    )
+                    _roamingStatus.value = status
+                    _roamingTrail.value = db.loadRecentRoamingTrail()
+                    val all = db.listSessions()
+                    _sessions.value = all
+                    status.activeZoneId?.let { zid ->
+                        _selectedBundle.value = db.loadSessionBundle(zid)
+                    }
+                }
+            }
+        }
+
+        pdr.onStepDetected = { processTick() }
+        pdr.onGnssDisplacement = { processTick() }
+
+        backgroundLoopJob?.cancel()
+        backgroundLoopJob = viewModelScope.launch(Dispatchers.IO) {
+            // Immediate initial sample
+            delay(600L)
+            processTick()
+            while (isActive && _isEverywhereRoaming.value) {
+                delay(4000L)
+                processTick()
+            }
         }
     }
 
+    fun stopEverywhereRoaming() {
+        if (!_isEverywhereRoaming.value) return
+        _isEverywhereRoaming.value = false
+        pdr.onStepDetected = null
+        pdr.onGnssDisplacement = null
+        backgroundLoopJob?.cancel()
+        backgroundLoopJob = null
+        FieldCaptureService.stop(app)
+
+        _roamingStatus.value = _roamingStatus.value.copy(
+            isRoamingActive = false,
+            statusDetail = "Roaming paused — discovered zones queued for idle charging compute"
+        )
+
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshSessionsAndTrail(roamingManager.currentZoneId())
+            coordinator.enqueueOneTimeIdleRun()
+        }
+    }
+
+    fun simulateMultiPlaceRoamingDay() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val simManager = RoamingZoneManager(
+                database = db,
+                onResetLocalZoneFrame = { _, _ -> }
+            )
+            val steps = SyntheticFloorplanBenchmark.generateMultiPlaceRoamingSteps(
+                seed = System.currentTimeMillis()
+            )
+            var lastStat = RoamingStatusSnapshot()
+            for (st in steps) {
+                lastStat = simManager.processRoamingSample(
+                    imu = st.imu,
+                    liveObservations = st.observations,
+                    nowMs = st.timestampMs
+                )
+            }
+            _roamingStatus.value = lastStat.copy(
+                isRoamingActive = false,
+                statusDetail = "Simulated 1.3km Roam: 2 Auto-Zones discovered + Home revisit merged!"
+            )
+            val all = db.listSessions()
+            _sessions.value = all
+            _roamingTrail.value = db.loadRecentRoamingTrail()
+            val newestAuto = all.firstOrNull { it.sessionKind == SessionKind.AUTO_MICRO_ZONE }
+            if (newestAuto != null) {
+                _selectedBundle.value = db.loadSessionBundle(newestAuto.sessionId)
+            }
+            coordinator.enqueueOneTimeIdleRun()
+        }
+    }
+
+    fun clearRoamingTrailHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearRoamingTrail()
+            _roamingTrail.value = emptyList()
+        }
+    }
+
+    // =========================================================================
+    // SINGLE-VENUE MANUAL SURVEY MODE
+    // =========================================================================
     fun startFieldSurvey(customTitle: String? = null) {
-        if (_isRecordingSurvey.value) return
+        if (_isRecordingManualSurvey.value) return
+        if (_isEverywhereRoaming.value) stopEverywhereRoaming()
+
         val now = System.currentTimeMillis()
         val sid = "survey_$now"
         val fmt = SimpleDateFormat("MMM dd HH:mm", Locale.US).format(Date(now))
-        val title = customTitle?.takeIf { it.isNotBlank() } ?: "S25 Field Survey ($fmt)"
+        val title = customTitle?.takeIf { it.isNotBlank() } ?: "Single Venue Survey ($fmt)"
 
+        val imuNow = pdr.state.value
         val newSession = ResearchSession(
             sessionId = sid,
             title = title,
             createdAtMs = now,
             isSyntheticBenchmark = false,
-            notes = "Live dual-spectrum Wi-Fi (2.4/5/6 GHz + RTT) + BLE 5.4 + 6-DOF IMU field walk."
+            notes = "Focused single-venue dual-spectrum Wi-Fi + BLE 5.4 + 6-DOF IMU survey.",
+            sessionKind = SessionKind.MANUAL_SURVEY,
+            anchorLatitude = imuNow.latitude,
+            anchorLongitude = imuNow.longitude,
+            worldEastMeters = imuNow.worldEastMeters,
+            worldNorthMeters = imuNow.worldNorthMeters
         )
 
-        activeSurveySessionId = sid
-        nextPoseId = 0
+        activeManualSessionId = sid
+        nextManualPoseId = 0
         _activeSurveyPoses.value = emptyList()
         _activeSurveyObsCount.value = 0
-        _isRecordingSurvey.value = true
+        _isRecordingManualSurvey.value = true
 
-        pdr.reset()
-        pdr.start(resetOrigin = true)
+        pdr.resetLocalZoneFrame(0.0, 0.0)
+        pdr.start(resetOrigin = false)
         rf.start(sid)
         FieldCaptureService.start(app, title)
 
         viewModelScope.launch(Dispatchers.IO) {
             db.createOrReplaceSession(newSession)
-            recordSurveyWaypointInternal(isAnchor = true, anchorLabel = "Start Origin")
+            recordManualSurveyWaypoint(isAnchor = true, anchorLabel = "Start Origin")
             _sessions.value = db.listSessions()
             _selectedBundle.value = db.loadSessionBundle(sid)
         }
 
-        // Capture a synchronized pose + RF fingerprint on every physical step
         pdr.onStepDetected = {
-            if (_isRecordingSurvey.value) {
+            if (_isRecordingManualSurvey.value) {
                 viewModelScope.launch(Dispatchers.IO) {
-                    recordSurveyWaypointInternal(isAnchor = false, anchorLabel = null)
+                    recordManualSurveyWaypoint(isAnchor = false, anchorLabel = null)
                 }
             }
         }
 
-        // Also capture periodic stationary/slow-walk RF bursts every 3.5s so standing measurements accumulate
-        autoTimedSampleJob?.cancel()
-        autoTimedSampleJob = viewModelScope.launch(Dispatchers.IO) {
-            while (isActive && _isRecordingSurvey.value) {
+        backgroundLoopJob?.cancel()
+        backgroundLoopJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && _isRecordingManualSurvey.value) {
                 delay(3500L)
-                if (_isRecordingSurvey.value) {
-                    recordSurveyWaypointInternal(isAnchor = false, anchorLabel = null)
+                if (_isRecordingManualSurvey.value) {
+                    recordManualSurveyWaypoint(isAnchor = false, anchorLabel = null)
                 }
             }
         }
     }
 
     fun stopFieldSurvey() {
-        if (!_isRecordingSurvey.value) return
-        _isRecordingSurvey.value = false
+        if (!_isRecordingManualSurvey.value) return
+        _isRecordingManualSurvey.value = false
         pdr.onStepDetected = null
-        autoTimedSampleJob?.cancel()
-        autoTimedSampleJob = null
+        backgroundLoopJob?.cancel()
+        backgroundLoopJob = null
         FieldCaptureService.stop(app)
 
-        val finishedId = activeSurveySessionId
-        activeSurveySessionId = null
+        val finishedId = activeManualSessionId
+        activeManualSessionId = null
 
         viewModelScope.launch(Dispatchers.IO) {
-            _sessions.value = db.listSessions()
-            if (finishedId != null) {
-                _selectedBundle.value = db.loadSessionBundle(finishedId)
-            }
-            // Queue overnight idle WorkManager reconstruction automatically
+            refreshSessionsAndTrail(finishedId)
             coordinator.enqueueOneTimeIdleRun()
         }
     }
 
-    fun manualStepAndSample() {
-        pdr.manualStep(0.75)
-        if (!_isRecordingSurvey.value) return
-        // If pdr.onStepDetected already recorded it, great; no duplicate needed
-    }
-
-    fun pinGroundTruthAnchor(xMeters: Double, yMeters: Double, label: String = "Pinned Anchor") {
-        pdr.anchorPosition(xMeters, yMeters)
-        if (_isRecordingSurvey.value) {
-            viewModelScope.launch(Dispatchers.IO) {
-                recordSurveyWaypointInternal(isAnchor = true, anchorLabel = label)
-            }
-        }
-    }
-
-    private fun recordSurveyWaypointInternal(isAnchor: Boolean, anchorLabel: String?) {
-        val sid = activeSurveySessionId ?: return
+    private fun recordManualSurveyWaypoint(isAnchor: Boolean, anchorLabel: String?) {
+        val sid = activeManualSessionId ?: return
         val imu = pdr.state.value
-        val pid = nextPoseId++
+        val pid = nextManualPoseId++
         val pose = TrajectoryPose(
             poseId = pid,
             sessionId = sid,
@@ -245,7 +336,12 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
             stepCount = imu.stepCount,
             pressureHpa = imu.pressureHpa,
             isGroundTruthAnchor = isAnchor,
-            anchorLabel = anchorLabel
+            anchorLabel = anchorLabel,
+            latitude = imu.latitude,
+            longitude = imu.longitude,
+            gpsAccuracyMeters = imu.gpsAccuracyMeters,
+            speedMps = imu.speedMps,
+            mobilityState = imu.mobilityState
         )
         db.insertPose(pose)
         val batch = rf.capturePoseFingerprint(pid)
@@ -255,28 +351,70 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
         _activeSurveyObsCount.value = _activeSurveyObsCount.value + batch.size
     }
 
+    fun generateNewDigitalTwinBenchmark() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ts = System.currentTimeMillis()
+            val synth = SyntheticFloorplanBenchmark.generate(
+                sessionId = "digital_twin_$ts",
+                seed = ts xor 0x525FL
+            )
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ts))
+            val titled = synth.session.copy(title = "Digital Twin Facility ($fmt)")
+            db.insertFullDataset(
+                session = titled,
+                poses = synth.poses,
+                observations = synth.observations,
+                syntheticWalls = synth.groundTruthWalls,
+                groundTruthEmitters = synth.groundTruthEmitters
+            )
+            refreshSessionsAndTrail(titled.sessionId)
+        }
+    }
+
+    fun manualStepAndSample() {
+        pdr.manualStep(0.75)
+    }
+
+    fun pinGroundTruthAnchor(xMeters: Double, yMeters: Double, label: String = "Pinned Anchor") {
+        pdr.anchorPosition(xMeters, yMeters)
+        if (_isRecordingManualSurvey.value) {
+            viewModelScope.launch(Dispatchers.IO) {
+                recordManualSurveyWaypoint(isAnchor = true, anchorLabel = label)
+            }
+        }
+    }
+
     fun runSolveNow(deepOvernightMode: Boolean) {
         val sid = _selectedBundle.value?.session?.sessionId ?: return
         if (computeProgress.value.isRunning) return
         viewModelScope.launch {
             val res = coordinator.solveSession(sid, deepOvernightMode = deepOvernightMode)
             if (res != null) {
-                withContext(Dispatchers.IO) {
-                    _sessions.value = db.listSessions()
-                    _selectedBundle.value = db.loadSessionBundle(sid)
-                }
+                refreshSessionsAndTrail(sid)
             }
+        }
+    }
+
+    fun runBatchSolveAllUnsolved(deepOvernightMode: Boolean = false) {
+        if (computeProgress.value.isRunning) return
+        viewModelScope.launch {
+            val unsolved = withContext(Dispatchers.IO) { db.getUnsolvedSessionIds() }
+            var lastSolvedId: String? = null
+            for (sid in unsolved) {
+                val res = coordinator.solveSession(sid, deepOvernightMode = deepOvernightMode)
+                if (res != null) lastSolvedId = sid
+            }
+            refreshSessionsAndTrail(lastSolvedId)
         }
     }
 
     fun deleteSelectedSession() {
         val sid = _selectedBundle.value?.session?.sessionId ?: return
-        if (_isRecordingSurvey.value && sid == activeSurveySessionId) return
+        if (_isRecordingManualSurvey.value && sid == activeManualSessionId) return
+        if (_isEverywhereRoaming.value && sid == roamingManager.currentZoneId()) return
         viewModelScope.launch(Dispatchers.IO) {
             db.deleteSession(sid)
-            val all = db.listSessions()
-            _sessions.value = all
-            _selectedBundle.value = all.firstOrNull()?.let { db.loadSessionBundle(it.sessionId) }
+            refreshSessionsAndTrail()
         }
     }
 
@@ -288,7 +426,12 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
         val bundle = _selectedBundle.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                ResearchDataExporter.exportAndShareJson(context, bundle, _hardware.value)
+                ResearchDataExporter.exportAndShareJson(
+                    context = context,
+                    bundle = bundle,
+                    hardware = _hardware.value,
+                    roamingTrail = _roamingTrail.value
+                )
             }
         }
     }
@@ -304,23 +447,25 @@ class LabViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openDeveloperOptions(context: Context) {
         runCatching {
-            val intent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }.onFailure {
-            runCatching {
-                val fallback = Intent(Settings.ACTION_SETTINGS).apply {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(fallback)
+            )
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
             }
         }
     }
 
     override fun onCleared() {
         super.onCleared()
-        if (!_isRecordingSurvey.value) {
+        if (!_isRecordingManualSurvey.value && !_isEverywhereRoaming.value) {
             pdr.stop()
             rf.stop()
         }

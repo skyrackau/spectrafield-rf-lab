@@ -22,9 +22,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
-import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -141,7 +141,10 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
     val strictDoze by vm.strictDozeRequired.collectAsState()
     val sessions by vm.sessions.collectAsState()
     val selectedBundle by vm.selectedBundle.collectAsState()
-    val isRecording by vm.isRecordingSurvey.collectAsState()
+    val isRoaming by vm.isEverywhereRoaming.collectAsState()
+    val roamingStatus by vm.roamingStatus.collectAsState()
+    val roamingTrail by vm.roamingTrail.collectAsState()
+    val isRecordingManual by vm.isRecordingManualSurvey.collectAsState()
     val activePoses by vm.activeSurveyPoses.collectAsState()
     val activeObsCount by vm.activeSurveyObsCount.collectAsState()
 
@@ -161,9 +164,9 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("SpectraField RF Lab", style = MaterialTheme.typography.titleLarge)
+                        Text("SpectraField RF Atlas", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            "Dual-Spectrum Wi-Fi 7 / BLE 5.4 Tomography & Idle SLAM",
+                            "Everywhere Roaming GNSS+RF Clustering & Idle Tomography",
                             fontSize = 11.sp,
                             color = TextMuted
                         )
@@ -171,11 +174,12 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
                     Spacer(Modifier.width(8.dp))
                     StatusPill(
                         text = when {
-                            isRecording -> "REC WALK"
+                            isRoaming -> "ROAMING"
+                            isRecordingManual -> "REC WALK"
                             computeProgress.isRunning -> "SOLVING (${computeProgress.activeThreads}T)"
-                            else -> "READY"
+                            else -> "v1.1 READY"
                         },
-                        color = if (isRecording || computeProgress.isRunning) EmeraldAccent else CyanAccent
+                        color = if (isRoaming || isRecordingManual || computeProgress.isRunning) EmeraldAccent else CyanAccent
                     )
                 }
                 HorizontalDivider(color = CardBorder, thickness = 1.dp)
@@ -196,15 +200,15 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
                 NavigationBarItem(
                     selected = currentTab == 0,
                     onClick = { currentTab = 0 },
-                    icon = { Icon(Icons.Default.Explore, contentDescription = "Survey") },
-                    label = { Text("Survey", fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.Public, contentDescription = "Atlas") },
+                    label = { Text("Atlas", fontSize = 11.sp) },
                     colors = navColors
                 )
                 NavigationBarItem(
                     selected = currentTab == 1,
                     onClick = { currentTab = 1 },
                     icon = { Icon(Icons.Default.GridOn, contentDescription = "Tomography") },
-                    label = { Text("Tomography", fontSize = 11.sp) },
+                    label = { Text("Zone Map", fontSize = 11.sp) },
                     colors = navColors
                 )
                 NavigationBarItem(
@@ -235,7 +239,10 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
                     rfSnapshot = rfSnap,
                     inertial = inertial,
                     hasPermissions = hasPermissions,
-                    isRecording = isRecording,
+                    isEverywhereRoaming = isRoaming,
+                    roamingStatus = roamingStatus,
+                    roamingTrail = roamingTrail,
+                    isRecordingManual = isRecordingManual,
                     activeSurveyPoses = activePoses,
                     activeObsCount = activeObsCount,
                     sessions = sessions,
@@ -244,8 +251,11 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
                         permLauncher.launch(requiredPermissions.toTypedArray())
                     },
                     onOpenDevOptions = { vm.openDeveloperOptions(context) },
-                    onStartSurvey = { vm.startFieldSurvey() },
-                    onStopSurvey = { vm.stopFieldSurvey() },
+                    onStartEverywhereRoaming = { vm.startEverywhereRoaming() },
+                    onStopEverywhereRoaming = { vm.stopEverywhereRoaming() },
+                    onSimulateMultiPlaceRoam = { vm.simulateMultiPlaceRoamingDay() },
+                    onStartManualSurvey = { vm.startFieldSurvey() },
+                    onStopManualSurvey = { vm.stopFieldSurvey() },
                     onManualStep = { vm.manualStepAndSample() },
                     onPinAnchor = { x, y -> vm.pinGroundTruthAnchor(x, y) },
                     onSelectSession = { vm.selectSession(it) },
@@ -270,7 +280,8 @@ private fun SpectraFieldWorkstation(vm: LabViewModel = viewModel()) {
                     selectedBundle = selectedBundle,
                     onToggleIdleConfig = { en, doze -> vm.updateIdleSchedule(en, doze) },
                     onRunStandardSolve = { vm.runSolveNow(deepOvernightMode = false) },
-                    onRunDeepOvernightSolve = { vm.runSolveNow(deepOvernightMode = true) }
+                    onRunDeepOvernightSolve = { vm.runSolveNow(deepOvernightMode = true) },
+                    onBatchSolveAllUnsolved = { vm.runBatchSolveAllUnsolved(deepOvernightMode = false) }
                 )
 
                 3 -> SpectrumAndExportTab(

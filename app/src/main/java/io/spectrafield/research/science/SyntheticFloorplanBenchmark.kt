@@ -1,5 +1,6 @@
 package io.spectrafield.research.science
 
+import io.spectrafield.research.model.MobilityState
 import io.spectrafield.research.model.RadioProtocol
 import io.spectrafield.research.model.ResearchSession
 import io.spectrafield.research.model.RfObservation
@@ -249,4 +250,184 @@ object SyntheticFloorplanBenchmark {
 
     private fun cross(ax: Double, ay: Double, bx: Double, by: Double, px: Double, py: Double): Double =
         (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+
+    data class SimulatedRoamingStep(
+        val imu: io.spectrafield.research.hardware.LiveInertialState,
+        val observations: List<RfObservation>,
+        val timestampMs: Long
+    )
+
+    /**
+     * Simulates an all-day multi-kilometer roaming journey:
+     * Home Zone (0, 0) -> 350m Outdoor Street Walk -> 900m Vehicle Transit ->
+     * Campus Lab Zone (1120m E, 640m N) -> Return Transit -> Evening Re-Entry at Home Zone!
+     */
+    fun generateMultiPlaceRoamingSteps(seed: Long = 20261231L): List<SimulatedRoamingStep> {
+        val rng = Random(seed)
+        val baseLat = -33.8688
+        val baseLon = 151.2093
+        var ts = System.currentTimeMillis() - 3600_000L
+        val steps = ArrayList<SimulatedRoamingStep>()
+
+        fun enuToLatLon(e: Double, n: Double): Pair<Double, Double> {
+            val dLat = (n / 6_371_000.0) * (180.0 / Math.PI)
+            val dLon = (e / (6_378_137.0 * cos(baseLat * Math.PI / 180.0))) * (180.0 / Math.PI)
+            return (baseLat + dLat) to (baseLon + dLon)
+        }
+
+        fun makeObs(prefix: String, ssidBase: String, lx: Double, ly: Double): List<RfObservation> {
+            val aps = listOf(
+                Triple("$prefix:01", "$ssidBase-WiFi7", 3.5 to 3.0),
+                Triple("$prefix:02", "$ssidBase-5G-North", 13.0 to 10.5),
+                Triple("$prefix:03", "$ssidBase-Mesh", 8.5 to 6.0),
+                Triple("$prefix:04", "$ssidBase-IoT", 12.5 to 2.5)
+            )
+            return aps.mapIndexed { idx, (id, name, pos) ->
+                val d = hypot(lx - pos.first, ly - pos.second).coerceAtLeast(0.5)
+                val proto = if (idx == 0) RadioProtocol.WIFI_6 else if (idx < 3) RadioProtocol.WIFI_5 else RadioProtocol.WIFI_2_4
+                val rssi = (-35.0 - 22.0 * log10(d) + rng.nextGaussian() * 1.4).roundToInt().coerceIn(-90, -28)
+                RfObservation(
+                    sessionId = "roam",
+                    poseId = 0,
+                    timestampMs = ts,
+                    emitterId = "wifi:$id",
+                    label = name,
+                    protocol = proto,
+                    frequencyMhz = if (proto == RadioProtocol.WIFI_6) 6175 else if (proto == RadioProtocol.WIFI_5) 5240 else 2437,
+                    channelWidthMhz = if (proto == RadioProtocol.WIFI_6) 320 else 80,
+                    standardLabel = if (proto == RadioProtocol.WIFI_6) "802.11be (Wi-Fi 7)" else "802.11ax",
+                    rssiDbm = rssi
+                )
+            }
+        }
+
+        // Phase 1: Morning Indoor Walk at Home (16 poses around 0..14m)
+        for (i in 0 until 16) {
+            ts += 2500L
+            val angle = (i / 16.0) * 2.0 * Math.PI
+            val lx = 7.0 + 5.0 * cos(angle)
+            val ly = 6.0 + 4.0 * sin(angle)
+            val (lat, lon) = enuToLatLon(lx, ly)
+            steps.add(
+                SimulatedRoamingStep(
+                    imu = io.spectrafield.research.hardware.LiveInertialState(
+                        x = lx, y = ly, worldEastMeters = lx, worldNorthMeters = ly,
+                        latitude = lat, longitude = lon, gpsAccuracyMeters = 22f, speedMps = 0.9f,
+                        mobilityState = MobilityState.INDOOR_WALK, stepCount = i
+                    ),
+                    observations = makeObs("aa:11:00:00:00", "HomeLab", lx, ly),
+                    timestampMs = ts
+                )
+            )
+        }
+
+        // Phase 2: 280m Outdoor Street Walk heading NE (GPS sharp 4.5m, transient street APs)
+        for (i in 1..18) {
+            ts += 4000L
+            val e = 12.0 + i * 15.0
+            val n = 8.0 + i * 9.0
+            val (lat, lon) = enuToLatLon(e, n)
+            val streetAp = RfObservation(
+                sessionId = "roam", poseId = 0, timestampMs = ts,
+                emitterId = "wifi:st:00:00:00:${"%02d".format(i)}",
+                label = "StreetCafe-$i",
+                protocol = RadioProtocol.WIFI_2_4,
+                frequencyMhz = 2412, channelWidthMhz = 20, standardLabel = "802.11n",
+                rssiDbm = -79
+            )
+            steps.add(
+                SimulatedRoamingStep(
+                    imu = io.spectrafield.research.hardware.LiveInertialState(
+                        x = e, y = n, worldEastMeters = e, worldNorthMeters = n,
+                        latitude = lat, longitude = lon, gpsAccuracyMeters = 4.5f, speedMps = 1.45f,
+                        mobilityState = MobilityState.OUTDOOR_WALK, stepCount = 16 + i * 18
+                    ),
+                    observations = listOf(streetAp),
+                    timestampMs = ts
+                )
+            )
+        }
+
+        // Phase 3: 850m Vehicle / Light-Rail Transit at 11.5 m/s (~41 km/h) -> Campus Hub (1120m E, 640m N)
+        for (i in 1..14) {
+            ts += 5000L
+            val frac = i / 14.0
+            val e = 282.0 + frac * (1120.0 - 282.0)
+            val n = 170.0 + frac * (640.0 - 170.0)
+            val (lat, lon) = enuToLatLon(e, n)
+            steps.add(
+                SimulatedRoamingStep(
+                    imu = io.spectrafield.research.hardware.LiveInertialState(
+                        x = 0.0, y = 0.0, worldEastMeters = e, worldNorthMeters = n,
+                        latitude = lat, longitude = lon, gpsAccuracyMeters = 3.8f, speedMps = 11.5f,
+                        mobilityState = MobilityState.TRANSIT_VEHICLE
+                    ),
+                    observations = emptyList(),
+                    timestampMs = ts
+                )
+            )
+        }
+
+        // Phase 4: Midday Indoor Walk at Campus Research Hub (18 poses around local 0..15m at 1120E, 640N)
+        for (i in 0 until 18) {
+            ts += 2500L
+            val angle = (i / 18.0) * 2.0 * Math.PI
+            val lx = 7.5 + 5.5 * cos(angle)
+            val ly = 5.5 + 4.2 * sin(angle)
+            val we = 1120.0 + lx
+            val wn = 640.0 + ly
+            val (lat, lon) = enuToLatLon(we, wn)
+            steps.add(
+                SimulatedRoamingStep(
+                    imu = io.spectrafield.research.hardware.LiveInertialState(
+                        x = lx, y = ly, worldEastMeters = we, worldNorthMeters = wn,
+                        latitude = lat, longitude = lon, gpsAccuracyMeters = 24f, speedMps = 0.85f,
+                        mobilityState = MobilityState.INDOOR_WALK, stepCount = i
+                    ),
+                    observations = makeObs("bb:22:00:00:00", "CampusHub", lx, ly),
+                    timestampMs = ts
+                )
+            )
+        }
+
+        // Phase 5: Return Transit + Evening Revisit at Home Zone (12 poses -> merges into Visit #2 of HomeLab!)
+        for (i in 1..10) {
+            ts += 5000L
+            val frac = i / 10.0
+            val e = 1120.0 * (1.0 - frac)
+            val n = 640.0 * (1.0 - frac) + sin(frac * Math.PI) * 110.0
+            val (lat, lon) = enuToLatLon(e, n)
+            steps.add(
+                SimulatedRoamingStep(
+                    imu = io.spectrafield.research.hardware.LiveInertialState(
+                        x = 0.0, y = 0.0, worldEastMeters = e, worldNorthMeters = n,
+                        latitude = lat, longitude = lon, gpsAccuracyMeters = 4.0f, speedMps = 10.2f,
+                        mobilityState = MobilityState.TRANSIT_VEHICLE
+                    ),
+                    observations = emptyList(),
+                    timestampMs = ts
+                )
+            )
+        }
+
+        for (i in 0 until 12) {
+            ts += 2500L
+            val lx = 3.0 + (i % 6) * 1.8
+            val ly = 3.5 + (i / 6) * 4.5
+            val (lat, lon) = enuToLatLon(lx, ly)
+            steps.add(
+                SimulatedRoamingStep(
+                    imu = io.spectrafield.research.hardware.LiveInertialState(
+                        x = lx, y = ly, worldEastMeters = lx, worldNorthMeters = ly,
+                        latitude = lat, longitude = lon, gpsAccuracyMeters = 20f, speedMps = 0.8f,
+                        mobilityState = MobilityState.INDOOR_WALK, stepCount = i
+                    ),
+                    observations = makeObs("aa:11:00:00:00", "HomeLab", lx, ly),
+                    timestampMs = ts
+                )
+            )
+        }
+
+        return steps
+    }
 }

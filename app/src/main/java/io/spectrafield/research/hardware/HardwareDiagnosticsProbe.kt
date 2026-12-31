@@ -1,5 +1,6 @@
 package io.spectrafield.research.hardware
 
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -12,7 +13,6 @@ import android.net.wifi.rtt.WifiRttManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
-import android.bluetooth.BluetoothManager
 import io.spectrafield.research.model.HardwareDiagnostics
 
 class HardwareDiagnosticsProbe(private val context: Context) {
@@ -22,7 +22,9 @@ class HardwareDiagnosticsProbe(private val context: Context) {
 
     fun snapshot(
         measuredScanIntervalSec: Double = 0.0,
-        blePacketsPerSec: Double = 0.0
+        blePacketsPerSec: Double = 0.0,
+        gpsFixActive: Boolean = false,
+        gpsAccuracyMeters: Float? = null
     ): HardwareDiagnostics {
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val rttManager = context.applicationContext.getSystemService(Context.WIFI_RTT_RANGING_SERVICE) as? WifiRttManager
@@ -104,7 +106,9 @@ class HardwareDiagnosticsProbe(private val context: Context) {
             batteryTempCelsius = tempC,
             thermalStatusCode = thermalCode,
             thermalStatusLabel = thermalLabelFor(thermalCode),
-            thermalHeadroom = cachedHeadroom
+            thermalHeadroom = cachedHeadroom,
+            gpsFixActive = gpsFixActive,
+            gpsAccuracyMeters = gpsAccuracyMeters
         )
     }
 

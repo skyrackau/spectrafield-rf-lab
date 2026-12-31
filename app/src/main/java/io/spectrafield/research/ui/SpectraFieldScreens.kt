@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Share
@@ -52,7 +53,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,11 +64,14 @@ import io.spectrafield.research.hardware.LiveRfSnapshot
 import io.spectrafield.research.model.ComputeProgressState
 import io.spectrafield.research.model.HardwareDiagnostics
 import io.spectrafield.research.model.ResearchSession
+import io.spectrafield.research.model.RoamingBreadcrumb
+import io.spectrafield.research.model.SessionKind
 import io.spectrafield.research.model.TrajectoryPose
+import io.spectrafield.research.science.RoamingStatusSnapshot
 import kotlin.math.hypot
 
 // =============================================================================
-// TAB 1: FIELD SURVEY & HARDWARE DIAGNOSTICS
+// TAB 1: EVERYWHERE ROAMING ATLAS & FIELD SURVEY
 // =============================================================================
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -77,15 +80,21 @@ fun FieldSurveyTab(
     rfSnapshot: LiveRfSnapshot,
     inertial: LiveInertialState,
     hasPermissions: Boolean,
-    isRecording: Boolean,
+    isEverywhereRoaming: Boolean,
+    roamingStatus: RoamingStatusSnapshot,
+    roamingTrail: List<RoamingBreadcrumb>,
+    isRecordingManual: Boolean,
     activeSurveyPoses: List<TrajectoryPose>,
     activeObsCount: Int,
     sessions: List<ResearchSession>,
     selectedBundle: LoadedSessionBundle?,
     onRequestPermissions: () -> Unit,
     onOpenDevOptions: () -> Unit,
-    onStartSurvey: () -> Unit,
-    onStopSurvey: () -> Unit,
+    onStartEverywhereRoaming: () -> Unit,
+    onStopEverywhereRoaming: () -> Unit,
+    onSimulateMultiPlaceRoam: () -> Unit,
+    onStartManualSurvey: () -> Unit,
+    onStopManualSurvey: () -> Unit,
     onManualStep: () -> Unit,
     onPinAnchor: (Double, Double) -> Unit,
     onSelectSession: (String) -> Unit,
@@ -93,6 +102,8 @@ fun FieldSurveyTab(
     onDeleteSelected: () -> Unit,
     onJumpToTomography: () -> Unit
 ) {
+    var showWorldAtlasView by remember { mutableStateOf(true) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -100,13 +111,12 @@ fun FieldSurveyTab(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Permission Banner if missing
         if (!hasPermissions) {
             InstrumentCard(borderColor = AmberAccent) {
-                Text("RF & Inertial Permissions Required", fontWeight = FontWeight.Bold, color = AmberAccent)
+                Text("RF, GNSS & Inertial Permissions Required", fontWeight = FontWeight.Bold, color = AmberAccent)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Android 15 requires Fine Location, Nearby Wi-Fi Devices, Bluetooth Scan, and Physical Activity permissions to expose multi-band BSSIDs, 802.11mc RTT, BLE 5.4 packets, and hardware step interrupts.",
+                    "Grant Fine Location (GPS + Wi-Fi BSSIDs), Nearby Wi-Fi, Bluetooth Scan, and Physical Activity so Everywhere Roaming can fuse outdoor GPS with indoor footsteps.",
                     fontSize = 12.sp,
                     color = TextMuted
                 )
@@ -121,164 +131,207 @@ fun FieldSurveyTab(
             }
         }
 
-        // Samsung Galaxy S25 Hardware Telemetry Matrix
-        InstrumentCard {
+        // PRIMARY CARD: Everywhere Roaming Mode (All-Day Auto-Segmenting GNSS + RF Atlas)
+        InstrumentCard(
+            borderColor = when {
+                isEverywhereRoaming -> EmeraldAccent
+                isRecordingManual -> CyanAccent
+                else -> CyanAccent.copy(alpha = 0.55f)
+            }
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("${hardware.deviceModel} • API ${hardware.sdkInt}", style = MaterialTheme.typography.titleMedium)
-                StatusPill(
-                    text = "${hardware.cpuCores} Cores • ${"%.1f".format(hardware.batteryTempCelsius)}°C",
-                    color = EmeraldAccent
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                CapabilityBadge("Wi-Fi 7 (11be)", hardware.hasWifi7_11beSupport)
-                CapabilityBadge("6 GHz Band", hardware.hasWifi6GhzSupport)
-                CapabilityBadge("802.11mc RTT", hardware.hasWifiRttHardware)
-                CapabilityBadge("BLE 5.4 (${"%.0f".format(rfSnapshot.blePacketsPerSec)} pkt/s)", hardware.bleEnabled)
-                CapabilityBadge(
-                    inertial.pressureHpa?.let { "Baro ${"%.1f".format(it)} hPa" } ?: "Barometer",
-                    hardware.hasBarometer
-                )
-            }
-
-            if (hardware.isWifiScanThrottledEstimate) {
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF162235))
-                        .padding(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Pro Tip: Unthrottle 1-2s Multi-AP Sweeps",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = CyanAccent
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Public,
+                            contentDescription = null,
+                            tint = if (isEverywhereRoaming) EmeraldAccent else CyanAccent,
+                            modifier = Modifier.size(18.dp)
                         )
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            "Connected link (4 Hz) & BLE 5.4 are unthrottled. Toggle 'Wi-Fi scan throttling' OFF in Developer Options for high-rate full sweeps.",
-                            fontSize = 10.sp,
-                            color = TextMuted
+                            if (isEverywhereRoaming) "EVERYWHERE ROAMING ACTIVE" else "Everywhere Roaming Atlas",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (isEverywhereRoaming) EmeraldAccent else TextPrimary
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = onOpenDevOptions) {
-                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Dev Opts", fontSize = 11.sp)
-                    }
-                }
-            }
-        }
-
-        // Active Walk Survey Radar & Controls
-        InstrumentCard(borderColor = if (isRecording) EmeraldAccent else CardBorder) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
                     Text(
-                        if (isRecording) "LIVE SURVEY RECORDING" else "6-DOF Inertial + Dual-RF Survey",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (isRecording) EmeraldAccent else TextPrimary
-                    )
-                    Text(
-                        if (isRecording) {
-                            "${activeSurveyPoses.size} poses • $activeObsCount RF observations logged"
+                        if (isEverywhereRoaming) {
+                            roamingStatus.statusDetail
                         } else {
-                            "Walk rooms normally; overnight idle compute solves SLAM & walls"
+                            "Carry your S25 anywhere: fuses outdoor GPS + indoor footsteps, skips driving, and auto-splits each place into a 0.35m room map."
                         },
                         fontSize = 11.sp,
                         color = TextMuted
                     )
                 }
-                if (!isRecording) {
+                Spacer(Modifier.width(8.dp))
+                if (!isEverywhereRoaming) {
                     Button(
-                        onClick = onStartSurvey,
+                        onClick = {
+                            showWorldAtlasView = true
+                            onStartEverywhereRoaming()
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.Black)
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Start Walk", fontWeight = FontWeight.Bold)
+                        Text("Roam", fontWeight = FontWeight.Bold)
                     }
                 } else {
                     Button(
-                        onClick = onStopSurvey,
+                        onClick = onStopEverywhereRoaming,
                         colors = ButtonDefaults.buttonColors(containerColor = CoralAlert, contentColor = Color.White)
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Finish", fontWeight = FontWeight.Bold)
+                        Text("Stop", fontWeight = FontWeight.Bold)
                     }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
 
-            val radarPoses = if (isRecording) activeSurveyPoses else (selectedBundle?.poses ?: emptyList())
-            LiveSurveyRadarCanvas(
-                poses = radarPoses,
-                liveInertial = inertial,
-                onTapAnchorCoordinate = { wx, wy ->
-                    onPinAnchor(wx, wy)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(235.dp)
-            )
+            // View Mode Chips: Macro World Trail vs Local Room Radar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = showWorldAtlasView,
+                        onClick = { showWorldAtlasView = true },
+                        label = { Text("World Trail (${roamingTrail.size})", fontSize = 11.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanAccent.copy(alpha = 0.22f),
+                            selectedLabelColor = CyanAccent
+                        )
+                    )
+                    FilterChip(
+                        selected = !showWorldAtlasView,
+                        onClick = { showWorldAtlasView = false },
+                        label = { Text("Local Room Radar", fontSize = 11.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanAccent.copy(alpha = 0.22f),
+                            selectedLabelColor = CyanAccent
+                        )
+                    )
+                }
+
+                StatusPill(
+                    text = inertial.mobilityState.label +
+                        (inertial.gpsAccuracyMeters?.let { " ±${"%.0f".format(it)}m" } ?: ""),
+                    color = when (inertial.mobilityState.name) {
+                        "TRANSIT_VEHICLE" -> VioletAccent
+                        "OUTDOOR_WALK" -> EmeraldAccent
+                        else -> CyanAccent
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            if (showWorldAtlasView) {
+                val discoveredZones = sessions.filter { !it.isSyntheticBenchmark }
+                RoamingWorldAtlasCanvas(
+                    breadcrumbs = roamingTrail,
+                    discoveredZones = discoveredZones,
+                    liveInertial = inertial,
+                    selectedZoneId = selectedBundle?.session?.sessionId,
+                    onSelectZonePin = { zid -> onSelectSession(zid) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(245.dp)
+                )
+            } else {
+                val radarPoses = if (isRecordingManual) activeSurveyPoses else (selectedBundle?.poses ?: emptyList())
+                LiveSurveyRadarCanvas(
+                    poses = radarPoses,
+                    liveInertial = inertial,
+                    onTapAnchorCoordinate = { wx, wy -> onPinAnchor(wx, wy) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(245.dp)
+                )
+            }
 
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (!isRecordingManual) {
+                    OutlinedButton(
+                        onClick = {
+                            showWorldAtlasView = false
+                            onStartManualSurvey()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Single-Room Walk", fontSize = 11.sp)
+                    }
+                } else {
+                    Button(
+                        onClick = onStopManualSurvey,
+                        colors = ButtonDefaults.buttonColors(containerColor = CoralAlert, contentColor = Color.White),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Finish Room ($activeObsCount)", fontSize = 11.sp)
+                    }
+                }
+
                 OutlinedButton(
                     onClick = onManualStep,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("+ Step (0.75m)", fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = { onPinAnchor(0.0, 0.0) },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Pin Origin (0,0)", fontSize = 11.sp)
                 }
             }
         }
 
-        // Research Dataset Manager & Digital Twin Benchmark Generator
+        // Discovered Places / Micro-Zones & Synthetic Simulators
         InstrumentCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Research Datasets (${sessions.size})", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(onClick = onGenerateBenchmark) {
-                    Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(15.dp))
+                Text("Discovered Zones & Datasets (${sessions.size})", style = MaterialTheme.typography.titleMedium)
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        showWorldAtlasView = true
+                        onSimulateMultiPlaceRoam()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("New Digital Twin", fontSize = 11.sp)
+                    Text("Sim 1.3km City Roam", fontSize = 10.sp)
+                }
+                OutlinedButton(
+                    onClick = onGenerateBenchmark,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Sim Lab Floorplan", fontSize = 10.sp)
                 }
             }
-            Spacer(Modifier.height(8.dp))
 
+            Spacer(Modifier.height(8.dp))
             for (s in sessions) {
                 val isSelected = s.sessionId == selectedBundle?.session?.sessionId
                 Row(
@@ -298,23 +351,28 @@ fun FieldSurveyTab(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = s.title,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        val visitTag = if (s.sessionKind == SessionKind.AUTO_MICRO_ZONE) {
+                            " • ${s.visitCount} visit(s)"
+                        } else ""
                         Text(
-                            text = s.title,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${s.poseCount} poses • ${s.rfSampleCount} packets • ${s.uniqueEmitterCount} emitters",
-                            fontSize = 11.sp,
+                            text = "${s.sessionKind.badge}$visitTag • ${s.poseCount} poses • ${s.uniqueEmitterCount} emitters",
+                            fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             color = TextMuted
                         )
                     }
                     Spacer(Modifier.width(6.dp))
                     StatusPill(
-                        text = if (s.isSolved) "SOLVED" else "QUEUED (IDLE)",
+                        text = if (s.isSolved) "SOLVED" else "QUEUED",
                         color = if (s.isSolved) EmeraldAccent else AmberAccent
                     )
                     if (isSelected && sessions.size > 1) {
@@ -340,10 +398,77 @@ fun FieldSurveyTab(
                     Icon(Icons.Default.Radar, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (selectedBundle.tomographyResult != null) "Inspect Reconstructed Tomography Map"
-                        else "Open Tomography & Run Multi-Core Solver",
-                        fontWeight = FontWeight.Bold
+                        if (selectedBundle.tomographyResult != null) "View 0.35m Tomography Map for Selected Zone"
+                        else "Open Selected Zone & Run Multi-Core Solver",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
                     )
+                }
+            }
+        }
+
+        // Samsung Galaxy S25 Hardware Telemetry Matrix
+        InstrumentCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("${hardware.deviceModel} • API ${hardware.sdkInt}", style = MaterialTheme.typography.titleMedium)
+                StatusPill(
+                    text = "${hardware.cpuCores} Cores • ${"%.1f".format(hardware.batteryTempCelsius)}°C",
+                    color = EmeraldAccent
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CapabilityBadge(
+                    hardware.gpsAccuracyMeters?.let { "GNSS ±${"%.0f".format(it)}m" } ?: "GNSS Fused",
+                    hardware.gpsFixActive
+                )
+                CapabilityBadge("Wi-Fi 7 (11be)", hardware.hasWifi7_11beSupport)
+                CapabilityBadge("6 GHz Band", hardware.hasWifi6GhzSupport)
+                CapabilityBadge("802.11mc RTT", hardware.hasWifiRttHardware)
+                CapabilityBadge("BLE 5.4 (${"%.0f".format(rfSnapshot.blePacketsPerSec)} pkt/s)", hardware.bleEnabled)
+                CapabilityBadge(
+                    inertial.pressureHpa?.let { "Baro ${"%.1f".format(it)} hPa" } ?: "Barometer",
+                    hardware.hasBarometer
+                )
+            }
+
+            if (hardware.isWifiScanThrottledEstimate) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF162235))
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Optional: Unthrottle Multi-AP Sweeps",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CyanAccent
+                        )
+                        Text(
+                            "Toggle 'Wi-Fi scan throttling' OFF in Developer Options for 2s full sweeps while walking.",
+                            fontSize = 10.sp,
+                            color = TextMuted
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = onOpenDevOptions) {
+                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Dev Opts", fontSize = 11.sp)
+                    }
                 }
             }
         }
@@ -375,14 +500,13 @@ fun TomographyMapTab(
     ) {
         if (bundle == null) {
             InstrumentCard {
-                Text("No session selected. Record a walk or generate a Digital Twin on the Survey tab.")
+                Text("No Zone selected. Start Everywhere Roaming or pick a Zone on the Atlas tab.")
             }
             return@Column
         }
 
         val tomo = bundle.tomographyResult
 
-        // Header & Instant Multi-Core Solve Action if Unsolved
         InstrumentCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -396,7 +520,7 @@ fun TomographyMapTab(
                             "${tomo.gridCols}×${tomo.gridRows} voxels (${"%.2f".format(tomo.cellSizeMeters)}m) • ${"%.1f".format(tomo.estimatedMflops)} MFLOPS" +
                                 (tomo.apLocalizationRmseMeters?.let { " • AP RMSE ${"%.2f".format(it)}m" } ?: "")
                         } else {
-                            "Awaiting idle charging compute — or tap Solve Now below"
+                            "${bundle.poses.size} poses (${bundle.session.visitCount} visit(s)) — queued for idle compute"
                         },
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
@@ -410,7 +534,7 @@ fun TomographyMapTab(
                     ) {
                         Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (tomo == null) "Solve Now" else "Re-Solve", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(if (tomo == null) "Solve Zone" else "Re-Solve", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
             }
@@ -432,7 +556,6 @@ fun TomographyMapTab(
             }
         }
 
-        // Layer Selection Chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -452,7 +575,6 @@ fun TomographyMapTab(
             }
         }
 
-        // Interactive 2D Tomography Canvas
         TomographyMapCanvas(
             poses = bundle.poses,
             result = tomo,
@@ -466,7 +588,6 @@ fun TomographyMapTab(
                 .height(330.dp)
         )
 
-        // Overlay Toggle Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -492,7 +613,6 @@ fun TomographyMapTab(
             }
         }
 
-        // Voxel Inspector Readout
         inspectedVoxel?.let { v ->
             InstrumentCard(borderColor = CyanAccent) {
                 Text(
@@ -513,10 +633,9 @@ fun TomographyMapTab(
             }
         }
 
-        // Scientific Findings Summary & Localized Emitter MLE Table
         if (tomo != null) {
             InstrumentCard {
-                Text("Spatial Synthesis & Active Learning Findings", style = MaterialTheme.typography.titleMedium)
+                Text("Zone Spatial Synthesis & Active Learning", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp))
                 MetricRow("SLAM Loop Closures", "${tomo.loopClosures.size} edges (mean drift fixed: ${"%.2f".format(tomo.meanSlamCorrectionMeters)} m)")
                 MetricRow("Optimal Relay Coord", "(${"%.1f".format(tomo.optimalNodeX)} m, ${"%.1f".format(tomo.optimalNodeY)} m) → ${"%.0f".format(tomo.optimalMeanCapacityMbps)} Mbps avg")
@@ -535,10 +654,7 @@ fun TomographyMapTab(
             }
 
             InstrumentCard {
-                Text(
-                    "Localized Transmitters — Path-Loss MLE (P₀, γ, σ_ψ)",
-                    style = MaterialTheme.typography.titleMedium
-                )
+                Text("Localized Transmitters — Path-Loss MLE (P₀, γ, σ_ψ)", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp))
                 for (em in tomo.estimatedEmitters.take(15)) {
                     val gtErr = if (em.groundTruthX != null && em.groundTruthY != null) {
@@ -591,7 +707,7 @@ fun TomographyMapTab(
 }
 
 // =============================================================================
-// TAB 3: IDLE PROCESSOR SUPERCOMPUTING & THERMAL GOVERNOR LAB
+// TAB 3: IDLE PROCESSOR SUPERCOMPUTING & MULTI-ZONE BATCH SOLVER
 // =============================================================================
 @Composable
 fun IdleComputeLabTab(
@@ -603,9 +719,10 @@ fun IdleComputeLabTab(
     selectedBundle: LoadedSessionBundle?,
     onToggleIdleConfig: (Boolean, Boolean) -> Unit,
     onRunStandardSolve: () -> Unit,
-    onRunDeepOvernightSolve: () -> Unit
+    onRunDeepOvernightSolve: () -> Unit,
+    onBatchSolveAllUnsolved: () -> Unit
 ) {
-    val unsolvedCount = sessions.count { !it.isSolved }
+    val unsolvedCount = sessions.count { !it.isSolved && it.poseCount >= 3 }
 
     Column(
         modifier = Modifier
@@ -614,7 +731,6 @@ fun IdleComputeLabTab(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Thermal & Processor Governor Telemetry
         InstrumentCard(borderColor = CyanAccent) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -641,15 +757,27 @@ fun IdleComputeLabTab(
             hardware.thermalHeadroom?.let {
                 MetricRow("OS Thermal Headroom (10s)", "${"%.2f".format(it)} (1.0 = throttling threshold)")
             }
-            MetricRow("Queued Unsolved Datasets", "$unsolvedCount of ${sessions.size} session(s)")
+            MetricRow("Queued Discovered Zones", "$unsolvedCount unsolved of ${sessions.size} total zone(s)")
+
+            if (unsolvedCount > 0 && !progress.isRunning) {
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onBatchSolveAllUnsolved,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = Color.Black),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Batch-Solve All $unsolvedCount Queued Zones Now", fontWeight = FontWeight.Bold)
+                }
+            }
         }
 
-        // Autonomous Overnight WorkManager Configuration
         InstrumentCard {
             Text("Autonomous Overnight Charging Scheduler", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             Text(
-                "Harvests idle Snapdragon processor cycles while your Galaxy S25 charges overnight to run high-iteration (1,100-step FISTA + 180-gen Differential Evolution) reconstructions.",
+                "Roam freely all day on minimal battery. At night on the charger, WorkManager automatically reconstructs every new or revisited Micro-Zone at 0.35m super-resolution.",
                 fontSize = 12.sp,
                 color = TextMuted
             )
@@ -661,8 +789,8 @@ fun IdleComputeLabTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Compute When Plugged In", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    Text("Enqueues WorkManager background solver for unsolved field walks", fontSize = 11.sp, color = TextMuted)
+                    Text("Auto-Compute Discovered Zones on Charger", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text("Solves all queued roaming zones automatically when plugged in", fontSize = 11.sp, color = TextMuted)
                 }
                 Switch(
                     checked = autoIdleEnabled,
@@ -678,7 +806,7 @@ fun IdleComputeLabTab(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Require Strict Android Device-Idle (Doze)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    Text("Wait until screen is untouched & stationary (turn OFF to compute immediately on charger)", fontSize = 11.sp, color = TextMuted)
+                    Text("Wait until screen is untouched overnight (turn OFF to start as soon as plugged in)", fontSize = 11.sp, color = TextMuted)
                 }
                 Switch(
                     checked = strictDozeRequired,
@@ -688,11 +816,10 @@ fun IdleComputeLabTab(
             }
         }
 
-        // Live Interactive Compute Benchmark & Console
         InstrumentCard {
-            Text("Interactive Multi-Core Compute Benchmark", style = MaterialTheme.typography.titleMedium)
+            Text("Single-Zone Multi-Core Benchmark", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Target Dataset: ${selectedBundle?.session?.title ?: "None"}",
+                "Selected Zone: ${selectedBundle?.session?.title ?: "None"}",
                 fontSize = 11.sp,
                 color = CyanAccent,
                 fontFamily = FontFamily.Monospace
@@ -775,7 +902,6 @@ fun SpectrumAndExportTab(
     onExportJson: () -> Unit,
     onExportCsv: () -> Unit
 ) {
-    val context = LocalContext.current
     val latestStationary = rfSnapshot.stationaryHistory.lastOrNull()
 
     Column(
@@ -785,7 +911,6 @@ fun SpectrumAndExportTab(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Stationary Multipath Allan-Variance & Fresnel Perturbation Monitor
         InstrumentCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -794,7 +919,7 @@ fun SpectrumAndExportTab(
             ) {
                 Column {
                     Text("Stationary Multipath Interferometry", style = MaterialTheme.typography.titleMedium)
-                    Text("Place S25 still on desk/nightstand to sense ambient Fresnel perturbations", fontSize = 11.sp, color = TextMuted)
+                    Text("Place S25 still on any desk/table to sense ambient Fresnel perturbations", fontSize = 11.sp, color = TextMuted)
                 }
                 StatusPill(
                     text = "Stillness ${"%.0f".format((latestStationary?.imuStillnessScore ?: 1.0) * 100)}%",
@@ -834,11 +959,10 @@ fun SpectrumAndExportTab(
             }
         }
 
-        // Scientific Research Export Card (JSON Matrix Bundle & Tidy pandas/R CSV)
         InstrumentCard(borderColor = VioletAccent) {
             Text("Open Science Dataset Export", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Active Session: ${selectedBundle?.session?.title ?: "None"} (${selectedBundle?.observations?.size ?: 0} packets)",
+                "Selected Zone: ${selectedBundle?.session?.title ?: "None"} (${selectedBundle?.observations?.size ?: 0} packets + World Trail)",
                 fontSize = 11.sp,
                 color = TextMuted
             )
@@ -870,7 +994,6 @@ fun SpectrumAndExportTab(
             }
         }
 
-        // Live Dual-Spectrum Telemetry Feed (Wi-Fi 2.4 / 5 / 6 GHz + RTT + BLE 5.4)
         InstrumentCard {
             Text(
                 "Live Ambient Spectrum (6G: ${rfSnapshot.wifi6Count} • 5G: ${rfSnapshot.wifi5Count} • 2.4G: ${rfSnapshot.wifi24Count} • BLE: ${rfSnapshot.bleCount})",
@@ -934,9 +1057,6 @@ fun SpectrumAndExportTab(
     }
 }
 
-// =============================================================================
-// REUSABLE SCIENTIFIC UI COMPONENTS
-// =============================================================================
 @Composable
 fun InstrumentCard(
     borderColor: Color = CardBorder,

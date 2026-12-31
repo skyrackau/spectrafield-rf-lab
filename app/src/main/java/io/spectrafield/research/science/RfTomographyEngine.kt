@@ -83,9 +83,13 @@ object RfTomographyEngine {
         val startMs = System.currentTimeMillis()
         val flopCounter = AtomicLong(0L)
 
+        val nonTransitPoses = rawPoses.filter {
+            it.mobilityState != io.spectrafield.research.model.MobilityState.TRANSIT_VEHICLE
+        }
+        val effectivePoses = nonTransitPoses.ifEmpty { rawPoses }
         // Ensure at least one pose exists
-        val seedPoses = if (rawPoses.isNotEmpty()) {
-            rawPoses.sortedBy { it.poseId }
+        val seedPoses = if (effectivePoses.isNotEmpty()) {
+            effectivePoses.sortedBy { it.poseId }
         } else {
             listOf(
                 TrajectoryPose(

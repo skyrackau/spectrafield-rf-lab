@@ -1,13 +1,13 @@
-# SpectraField RF Lab (`v1.0.0-S25`)
+# SpectraField RF Atlas (`v1.1.0-S25` — Everywhere Roaming Edition)
 
-**Dual-Spectrum (Wi-Fi 7 `2.4 / 5 / 6 GHz` + `802.11mc` RTT + Bluetooth 5.4 LE) Radio Tomographic Imaging, Pose-Graph SLAM & Thermal-Safe Idle Compute Research Workstation** built for **Android 15 / 16 (Samsung Galaxy S25)**.
+**All-Day Everywhere Roaming GNSS+IMU+RF Place Clusterer, Dual-Spectrum (Wi-Fi 7 `2.4 / 5 / 6 GHz` + `802.11mc` RTT + Bluetooth 5.4 LE) Radio Tomographic Imaging & Thermal-Safe Idle Compute Suite** built for **Android 15 / 16 (Samsung Galaxy S25)**.
 
-## Direct APK Download (Samsung Galaxy S25)
+## Direct APK Download (Samsung Galaxy S25 — In-Place Update Ready)
 
-Download **`SpectraField-S25-v1.0.0.apk`** directly:
-- **Direct 1-Tap APK Download:** [SpectraField-S25-v1.0.0.apk](https://github.com/skyrackau/spectrafield-rf-lab/raw/main/dist/SpectraField-S25-v1.0.0.apk)
-- **SHA-256:** `6983e873e284d5548237cbe6a47743567024f9fa9a4a83ae00327d329b01e311`
-- **Signing & Alignment:** APK Signature Scheme `v1 + v2 + v3`, 16 KB ELF & `zipalign -P 16` page-aligned, `targetSdk = 35`.
+Download **`SpectraField-S25-v1.1.0.apk`** directly (signed with the same key as `v1.0.0`, so tapping it updates cleanly in place):
+- **Direct 1-Tap APK Download:** [SpectraField-S25-v1.1.0.apk](https://github.com/skyrackau/spectrafield-rf-lab/raw/main/dist/SpectraField-S25-v1.1.0.apk)
+- **SHA-256:** `23e0dc8e082266dba83fff9f1a757df43b0ca08d943bcf656f3de6801f0284fc`
+- **Signing & Alignment:** APK Signature Scheme `v1 + v2 + v3`, 16 KB ELF & `zipalign -P 16` page-aligned, `targetSdk = 35`, `versionCode = 2`.
 
 ### Samsung S25 One UI Installation Note
 1. Open the downloaded `SpectraField-S25-v1.0.0.apk` on your Galaxy S25.

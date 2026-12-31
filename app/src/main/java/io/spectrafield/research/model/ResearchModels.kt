@@ -11,12 +11,26 @@ enum class RadioProtocol(val shortLabel: String, val centerBandGhz: Double) {
 
     val dielectricMultiplier: Double
         get() = when (this) {
-            // Higher carrier frequencies exhibit stronger dielectric wall & obstacle absorption
             WIFI_6 -> 1.65
             WIFI_5 -> 1.38
             WIFI_2_4 -> 1.00
             BLE_5 -> 0.95
         }
+}
+
+@Serializable
+enum class MobilityState(val label: String) {
+    STATIONARY("Stationary"),
+    INDOOR_WALK("Indoor PDR"),
+    OUTDOOR_WALK("Outdoor GNSS+IMU"),
+    TRANSIT_VEHICLE("Vehicle Transit")
+}
+
+@Serializable
+enum class SessionKind(val badge: String) {
+    AUTO_MICRO_ZONE("AUTO ZONE"),
+    MANUAL_SURVEY("SURVEY"),
+    DIGITAL_TWIN("BENCHMARK")
 }
 
 @Serializable
@@ -52,7 +66,34 @@ data class TrajectoryPose(
     val stepCount: Int,
     val pressureHpa: Double? = null,
     val isGroundTruthAnchor: Boolean = false,
-    val anchorLabel: String? = null
+    val anchorLabel: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val gpsAccuracyMeters: Float? = null,
+    val speedMps: Float? = null,
+    val mobilityState: MobilityState = MobilityState.INDOOR_WALK
+)
+
+/**
+ * Macro-scale breadcrumb logged continuously during Everywhere Roaming
+ * across streets, transit corridors, and visited buildings (spanning meters to tens of km).
+ */
+@Serializable
+data class RoamingBreadcrumb(
+    val id: Long = 0L,
+    val timestampMs: Long,
+    val eastMeters: Double,
+    val northMeters: Double,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val gpsAccuracyMeters: Float? = null,
+    val speedMps: Float = 0f,
+    val mobilityState: MobilityState = MobilityState.OUTDOOR_WALK,
+    val wifiCount: Int = 0,
+    val bleCount: Int = 0,
+    val peakRssiDbm: Int = -90,
+    val activeZoneId: String? = null,
+    val activeZoneTitle: String? = null
 )
 
 @Serializable
@@ -116,7 +157,6 @@ data class TomographyResult(
     val originX: Double,
     val originY: Double,
     val cellSizeMeters: Double,
-    // Row-major flattened grids (size = gridRows * gridCols)
     val attenuationGridDbPerM: List<Float>,
     val gpMeanDbmGrid: List<Float>,
     val gpStdDbGrid: List<Float>,
@@ -143,7 +183,14 @@ data class ResearchSession(
     val poseCount: Int = 0,
     val rfSampleCount: Int = 0,
     val uniqueEmitterCount: Int = 0,
-    val isSolved: Boolean = false
+    val isSolved: Boolean = false,
+    val sessionKind: SessionKind = if (isSyntheticBenchmark) SessionKind.DIGITAL_TWIN else SessionKind.MANUAL_SURVEY,
+    val anchorLatitude: Double? = null,
+    val anchorLongitude: Double? = null,
+    val worldEastMeters: Double? = null,
+    val worldNorthMeters: Double? = null,
+    val visitCount: Int = 1,
+    val signatureBssids: Set<String> = emptySet()
 )
 
 @Serializable
@@ -169,7 +216,9 @@ data class HardwareDiagnostics(
     val batteryTempCelsius: Double = 28.0,
     val thermalStatusCode: Int = 0,
     val thermalStatusLabel: String = "NOMINAL",
-    val thermalHeadroom: Float? = null
+    val thermalHeadroom: Float? = null,
+    val gpsFixActive: Boolean = false,
+    val gpsAccuracyMeters: Float? = null
 )
 
 data class ComputeProgressState(
@@ -196,5 +245,6 @@ data class FullSessionExportBundle(
     val session: ResearchSession,
     val poses: List<TrajectoryPose>,
     val rfObservations: List<RfObservation>,
-    val tomographyResult: TomographyResult?
+    val tomographyResult: TomographyResult?,
+    val roamingTrailSample: List<RoamingBreadcrumb> = emptyList()
 )

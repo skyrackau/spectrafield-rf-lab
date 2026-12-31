@@ -13,8 +13,8 @@ android {
         applicationId = "io.spectrafield.research"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0-S25"
+        versionCode = 2
+        versionName = "1.1.0-S25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

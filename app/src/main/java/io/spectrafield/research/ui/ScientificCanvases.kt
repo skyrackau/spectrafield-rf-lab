@@ -31,13 +31,17 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.spectrafield.research.hardware.LiveInertialState
+import io.spectrafield.research.model.MobilityState
 import io.spectrafield.research.model.RadioProtocol
+import io.spectrafield.research.model.ResearchSession
+import io.spectrafield.research.model.RoamingBreadcrumb
 import io.spectrafield.research.model.StationarySample
 import io.spectrafield.research.model.TomographyResult
 import io.spectrafield.research.model.TrajectoryPose
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -59,6 +63,203 @@ data class VoxelInspection(
 )
 
 /**
+ * Multi-Kilometer Macro World Roaming Atlas Canvas:
+ * Plots outdoor GNSS+IMU trails, dashed vehicle transit corridors, and tappable
+ * auto-discovered Micro-Zone venue pins across suburbs and cities.
+ */
+@Composable
+fun RoamingWorldAtlasCanvas(
+    breadcrumbs: List<RoamingBreadcrumb>,
+    discoveredZones: List<ResearchSession>,
+    liveInertial: LiveInertialState,
+    selectedZoneId: String?,
+    onSelectZonePin: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+
+    val zonePts = discoveredZones.mapNotNull { z ->
+        val e = z.worldEastMeters ?: return@mapNotNull null
+        val n = z.worldNorthMeters ?: return@mapNotNull null
+        Triple(z, e, n)
+    }
+
+    val allE = breadcrumbs.map { it.eastMeters } + zonePts.map { it.second } + liveInertial.worldEastMeters
+    val allN = breadcrumbs.map { it.northMeters } + zonePts.map { it.third } + liveInertial.worldNorthMeters
+
+    val rawMinE = allE.minOrNull() ?: 0.0
+    val rawMaxE = allE.maxOrNull() ?: 0.0
+    val rawMinN = allN.minOrNull() ?: 0.0
+    val rawMaxN = allN.maxOrNull() ?: 0.0
+
+    val margin = max(25.0, max(rawMaxE - rawMinE, rawMaxN - rawMinN) * 0.14)
+    val minE = rawMinE - margin
+    val maxE = rawMaxE + margin
+    val minN = rawMinN - margin
+    val maxN = rawMaxN + margin
+    val spanE = (maxE - minE).coerceAtLeast(50.0)
+    val spanN = (maxN - minN).coerceAtLeast(50.0)
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF050B14))
+            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, gestureZoom, _ ->
+                        zoom = (zoom * gestureZoom).coerceIn(0.75f, 12.0f)
+                        panOffset += pan
+                    }
+                }
+                .pointerInput(zonePts, minE, minN, spanE, spanN, zoom, panOffset) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            zoom = 1f
+                            panOffset = Offset.Zero
+                        },
+                        onTap = { tap ->
+                            val pad = 22f
+                            val scale = min(
+                                (size.width - 2 * pad) / spanE.toFloat(),
+                                (size.height - 2 * pad) / spanN.toFloat()
+                            ).coerceAtLeast(0.001f) * zoom
+                            val left = (size.width - spanE.toFloat() * scale) * 0.5f + panOffset.x
+                            val bottom = (size.height + spanN.toFloat() * scale) * 0.5f + panOffset.y
+
+                            // Hit-test discovered Micro-Zone pins (26px touch radius)
+                            var hitId: String? = null
+                            var bestDist = 36f
+                            for ((z, ze, zn) in zonePts) {
+                                val sx = left + (ze - minE).toFloat() * scale
+                                val sy = bottom - (zn - minN).toFloat() * scale
+                                val d = hypot((tap.x - sx).toDouble(), (tap.y - sy).toDouble()).toFloat()
+                                if (d < bestDist) {
+                                    bestDist = d
+                                    hitId = z.sessionId
+                                }
+                            }
+                            if (hitId != null) {
+                                onSelectZonePin(hitId)
+                            }
+                        }
+                    )
+                }
+        ) {
+            val pad = 22f
+            val scale = min(
+                (size.width - 2 * pad) / spanE.toFloat(),
+                (size.height - 2 * pad) / spanN.toFloat()
+            ).coerceAtLeast(0.001f) * zoom
+            val left = (size.width - spanE.toFloat() * scale) * 0.5f + panOffset.x
+            val bottom = (size.height + spanN.toFloat() * scale) * 0.5f + panOffset.y
+
+            fun toScreen(e: Double, n: Double): Offset =
+                Offset(left + (e - minE).toFloat() * scale, bottom - (n - minN).toFloat() * scale)
+
+            // Adaptive Geodesic / ENU Metric Grid (10m / 50m / 200m / 1000m)
+            val maxSpan = max(spanE, spanN)
+            val gridStep = when {
+                maxSpan > 4000.0 -> 1000.0
+                maxSpan > 1200.0 -> 250.0
+                maxSpan > 300.0 -> 50.0
+                else -> 15.0
+            }
+
+            var ge = ceil(minE / gridStep) * gridStep
+            while (ge <= maxE) {
+                drawLine(Color(0x1F4F7CAC), toScreen(ge, minN), toScreen(ge, maxN), 1f)
+                ge += gridStep
+            }
+            var gn = ceil(minN / gridStep) * gridStep
+            while (gn <= maxN) {
+                drawLine(Color(0x1F4F7CAC), toScreen(minE, gn), toScreen(maxE, gn), 1f)
+                gn += gridStep
+            }
+
+            // Draw Roaming Breadcrumb Segments (Transit = dashed violet, Walk = RF-colored solid)
+            if (breadcrumbs.size >= 2) {
+                val transitDash = PathEffect.dashPathEffect(floatArrayOf(9f, 7f), 0f)
+                for (i in 1 until breadcrumbs.size) {
+                    val a = breadcrumbs[i - 1]
+                    val b = breadcrumbs[i]
+                    val p0 = toScreen(a.eastMeters, a.northMeters)
+                    val p1 = toScreen(b.eastMeters, b.northMeters)
+                    val isTransit = b.mobilityState == MobilityState.TRANSIT_VEHICLE ||
+                        a.mobilityState == MobilityState.TRANSIT_VEHICLE
+
+                    if (isTransit) {
+                        drawLine(
+                            color = VioletAccent.copy(alpha = 0.72f),
+                            start = p0,
+                            end = p1,
+                            strokeWidth = 2.6f,
+                            pathEffect = transitDash
+                        )
+                    } else {
+                        val densityColor = when {
+                            b.wifiCount + b.bleCount >= 6 -> EmeraldAccent
+                            b.wifiCount + b.bleCount >= 2 -> CyanAccent
+                            else -> AmberAccent.copy(alpha = 0.85f)
+                        }
+                        drawLine(
+                            color = densityColor,
+                            start = p0,
+                            end = p1,
+                            strokeWidth = 3.6f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+
+            // Draw Discovered Micro-Zone Pins
+            for ((z, ze, zn) in zonePts) {
+                val pt = toScreen(ze, zn)
+                val isSel = z.sessionId == selectedZoneId
+                val pinColor = if (z.isSolved) EmeraldAccent else AmberAccent
+                if (isSel) {
+                    drawCircle(CyanAccent.copy(alpha = 0.25f), radius = 22f, center = pt)
+                    drawCircle(CyanAccent, radius = 16f, center = pt, style = Stroke(width = 2.4f))
+                }
+                drawCircle(Color(0xFF050B14), radius = 11f, center = pt)
+                drawCircle(pinColor, radius = 8.5f, center = pt)
+                if (z.visitCount > 1) {
+                    drawCircle(Color.White, radius = 3.2f, center = pt)
+                }
+            }
+
+            // Current Live User GNSS+IMU Marker
+            val cur = toScreen(liveInertial.worldEastMeters, liveInertial.worldNorthMeters)
+            drawCircle(CyanAccent.copy(alpha = 0.25f), radius = 14f, center = cur)
+            drawCircle(CyanAccent, radius = 5.5f, center = cur)
+        }
+
+        val spanLabel = if (max(spanE, spanN) >= 1000.0) {
+            "${"%.2f".format(spanE / 1000.0)}km × ${"%.2f".format(spanN / 1000.0)}km"
+        } else {
+            "${"%.0f".format(spanE)}m × ${"%.0f".format(spanN)}m"
+        }
+
+        Text(
+            text = "World Atlas ($spanLabel) • ${zonePts.size} Zones • Tap Zone pin to inspect • Pinch zoom",
+            color = TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(8.dp)
+                .background(Color(0xCC050A12), RoundedCornerShape(6.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
+}
+
+/**
  * Interactive 2D Pan/Zoom Spatial Tomography, SLAM Trajectory & Gaussian Process Canvas.
  */
 @Composable
@@ -75,7 +276,6 @@ fun TomographyMapCanvas(
     var zoom by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
-    // World bounds
     val minX = result?.originX ?: ((poses.minOfOrNull { min(it.rawX, it.slamX) } ?: -2.0) - 2.0)
     val minY = result?.originY ?: ((poses.minOfOrNull { min(it.rawY, it.slamY) } ?: -2.0) - 2.0)
     val maxX = if (result != null) {
@@ -103,8 +303,7 @@ fun TomographyMapCanvas(
                 .fillMaxSize()
                 .pointerInput(result, minX, minY, worldW, worldH) {
                     detectTransformGestures { _, pan, gestureZoom, _ ->
-                        val newZoom = (zoom * gestureZoom).coerceIn(0.8f, 6.0f)
-                        zoom = newZoom
+                        zoom = (zoom * gestureZoom).coerceIn(0.8f, 6.0f)
                         panOffset += pan
                     }
                 }
@@ -159,13 +358,9 @@ fun TomographyMapCanvas(
             val left = (size.width - drawW) * 0.5f + panOffset.x
             val bottom = (size.height + drawH) * 0.5f + panOffset.y
 
-            fun toScreen(wx: Double, wy: Double): Offset {
-                val sx = left + ((wx - minX).toFloat() * baseScale)
-                val sy = bottom - ((wy - minY).toFloat() * baseScale)
-                return Offset(sx, sy)
-            }
+            fun toScreen(wx: Double, wy: Double): Offset =
+                Offset(left + ((wx - minX).toFloat() * baseScale), bottom - ((wy - minY).toFloat() * baseScale))
 
-            // 1. Draw Reconstructed Tomography / GP Heatmap Voxels
             if (result != null) {
                 val cols = result.gridCols
                 val rows = result.gridRows
@@ -196,41 +391,27 @@ fun TomographyMapCanvas(
                         val idx = r * cols + c
                         val rawV = values.getOrElse(idx) { vMin }
                         val norm = ((rawV - vMin) / max(1e-3f, vMax - vMin)).coerceIn(0f, 1f)
-                        val color = colormapFor(layer, norm)
-                        val tl = toScreen(result.originX + c * result.cellSizeMeters, wyTop)
                         drawRect(
-                            color = color,
-                            topLeft = tl,
+                            color = colormapFor(layer, norm),
+                            topLeft = toScreen(result.originX + c * result.cellSizeMeters, wyTop),
                             size = Size(csPx, csPx)
                         )
                     }
                 }
             }
 
-            // 2. Metric 2m Coordinate Grid
             val gridStep = if (worldW > 24.0) 4.0 else 2.0
             var gx = ceil(minX / gridStep) * gridStep
             while (gx <= maxX) {
-                drawLine(
-                    color = Color(0x286C8BB5),
-                    start = toScreen(gx, minY),
-                    end = toScreen(gx, maxY),
-                    strokeWidth = 1f
-                )
+                drawLine(Color(0x286C8BB5), toScreen(gx, minY), toScreen(gx, maxY), 1f)
                 gx += gridStep
             }
             var gy = ceil(minY / gridStep) * gridStep
             while (gy <= maxY) {
-                drawLine(
-                    color = Color(0x286C8BB5),
-                    start = toScreen(minX, gy),
-                    end = toScreen(maxX, gy),
-                    strokeWidth = 1f
-                )
+                drawLine(Color(0x286C8BB5), toScreen(minX, gy), toScreen(maxX, gy), 1f)
                 gy += gridStep
             }
 
-            // 3. Synthetic Ground-Truth Wall Wireframe Overlay (for Benchmark Validation)
             if (showGroundTruthOverlay && result != null && result.syntheticWalls.isNotEmpty()) {
                 val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 7f), 0f)
                 for (w in result.syntheticWalls) {
@@ -245,7 +426,6 @@ fun TomographyMapCanvas(
                 }
             }
 
-            // 4. Raw Drifted PDR Trajectory vs SLAM Loop-Closed Trajectory
             if (poses.size >= 2) {
                 if (showSlamComparison) {
                     val rawPath = Path()
@@ -268,13 +448,8 @@ fun TomographyMapCanvas(
                     val pt = toScreen(p.slamX, p.slamY)
                     if (idx == 0) slamPath.moveTo(pt.x, pt.y) else slamPath.lineTo(pt.x, pt.y)
                 }
-                drawPath(
-                    path = slamPath,
-                    color = CyanAccent,
-                    style = Stroke(width = 3.4f, cap = StrokeCap.Round)
-                )
+                drawPath(slamPath, CyanAccent, style = Stroke(width = 3.4f, cap = StrokeCap.Round))
 
-                // Loop closure constraint edges
                 if (showSlamComparison && result != null) {
                     val poseMap = poses.associateBy { it.poseId }
                     for (lc in result.loopClosures) {
@@ -290,7 +465,6 @@ fun TomographyMapCanvas(
                 }
             }
 
-            // 5. Localized Emitters, 95% Confidence Ellipses & Ground-Truth Error Vectors
             if (result != null) {
                 for (em in result.estimatedEmitters.take(18)) {
                     val center = toScreen(em.x, em.y)
@@ -298,17 +472,8 @@ fun TomographyMapCanvas(
 
                     if (showConfidenceCircles) {
                         val radPx = (em.confidenceRadius95m.toFloat() * baseScale).coerceAtLeast(6f)
-                        drawCircle(
-                            color = protoColor.copy(alpha = 0.12f),
-                            radius = radPx,
-                            center = center
-                        )
-                        drawCircle(
-                            color = protoColor.copy(alpha = 0.45f),
-                            radius = radPx,
-                            center = center,
-                            style = Stroke(width = 1.4f)
-                        )
+                        drawCircle(protoColor.copy(alpha = 0.12f), radius = radPx, center = center)
+                        drawCircle(protoColor.copy(alpha = 0.45f), radius = radPx, center = center, style = Stroke(width = 1.4f))
                     }
 
                     if (showGroundTruthOverlay && em.groundTruthX != null && em.groundTruthY != null) {
@@ -320,31 +485,24 @@ fun TomographyMapCanvas(
                             strokeWidth = 1.6f,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
                         )
-                        drawCircle(
-                            color = Color.White,
-                            radius = 5.5f,
-                            center = gtPt,
-                            style = Stroke(width = 2f)
-                        )
+                        drawCircle(Color.White, radius = 5.5f, center = gtPt, style = Stroke(width = 2f))
                     }
 
                     drawCircle(color = Color(0xFF050A12), radius = 8.5f, center = center)
                     drawCircle(color = protoColor, radius = 6.2f, center = center)
                 }
 
-                // Active Learning Target Crosshair (on Uncertainty Layer)
                 if (layer == HeatmapLayer.GP_UNCERTAINTY) {
                     val al = toScreen(result.activeLearningTargetX, result.activeLearningTargetY)
-                    drawCircle(color = CoralAlert, radius = 12f, center = al, style = Stroke(width = 2.4f))
+                    drawCircle(CoralAlert, radius = 12f, center = al, style = Stroke(width = 2.4f))
                     drawLine(CoralAlert, Offset(al.x - 17f, al.y), Offset(al.x + 17f, al.y), strokeWidth = 2.2f)
                     drawLine(CoralAlert, Offset(al.x, al.y - 17f), Offset(al.x, al.y + 17f), strokeWidth = 2.2f)
                 }
 
-                // Optimal Relay Placement Diamond (on Shannon Capacity Layer)
                 if (layer == HeatmapLayer.SHANNON_CAPACITY) {
                     val opt = toScreen(result.optimalNodeX, result.optimalNodeY)
-                    drawCircle(color = EmeraldAccent, radius = 13f, center = opt, style = Stroke(width = 2.8f))
-                    drawCircle(color = Color.White, radius = 4.5f, center = opt)
+                    drawCircle(EmeraldAccent, radius = 13f, center = opt, style = Stroke(width = 2.8f))
+                    drawCircle(Color.White, radius = 4.5f, center = opt)
                 }
             }
         }
@@ -363,9 +521,6 @@ fun TomographyMapCanvas(
     }
 }
 
-/**
- * Live Pedestrian Dead-Reckoning Radar & Tap-to-Anchor Survey Canvas.
- */
 @Composable
 fun LiveSurveyRadarCanvas(
     poses: List<TrajectoryPose>,
@@ -417,7 +572,6 @@ fun LiveSurveyRadarCanvas(
             fun toScreen(wx: Double, wy: Double): Offset =
                 Offset(left + (wx - minX).toFloat() * scale, bottom - (wy - minY).toFloat() * scale)
 
-            // 1m / 2m radar grid
             val step = if (max(spanX, spanY) > 18.0) 2.0 else 1.0
             var gx = ceil(minX / step) * step
             while (gx <= maxX) {
@@ -430,20 +584,17 @@ fun LiveSurveyRadarCanvas(
                 gy += step
             }
 
-            // Origin crosshair (0, 0)
             val orig = toScreen(0.0, 0.0)
             drawLine(Color(0x55FFFFFF), Offset(orig.x - 10f, orig.y), Offset(orig.x + 10f, orig.y), 1.5f)
             drawLine(Color(0x55FFFFFF), Offset(orig.x, orig.y - 10f), Offset(orig.x, orig.y + 10f), 1.5f)
 
-            // Walked trajectory polyline
             if (poses.isNotEmpty()) {
                 val path = Path()
                 poses.forEachIndexed { idx, p ->
                     val pt = toScreen(p.rawX, p.rawY)
                     if (idx == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
                 }
-                val currPt = toScreen(liveInertial.x, liveInertial.y)
-                path.lineTo(currPt.x, currPt.y)
+                path.lineTo(toScreen(liveInertial.x, liveInertial.y).x, toScreen(liveInertial.x, liveInertial.y).y)
                 drawPath(path, CyanAccent, style = Stroke(width = 3.2f, cap = StrokeCap.Round))
 
                 for (p in poses) {
@@ -456,20 +607,16 @@ fun LiveSurveyRadarCanvas(
                 }
             }
 
-            // Current heading vector & live marker
             val cur = toScreen(liveInertial.x, liveInertial.y)
             val hdg = liveInertial.headingRad
-            val tip = Offset(
-                cur.x + (cos(hdg) * 24.0).toFloat(),
-                cur.y - (sin(hdg) * 24.0).toFloat()
-            )
+            val tip = Offset(cur.x + (cos(hdg) * 24.0).toFloat(), cur.y - (sin(hdg) * 24.0).toFloat())
             drawLine(EmeraldAccent, cur, tip, strokeWidth = 3.5f, cap = StrokeCap.Round)
             drawCircle(EmeraldAccent.copy(alpha = 0.25f), radius = 14f, center = cur)
             drawCircle(EmeraldAccent, radius = 6f, center = cur)
         }
 
         Text(
-            text = "Pos (${"%.2f".format(liveInertial.x)}m, ${"%.2f".format(liveInertial.y)}m, Δz=${"%.2f".format(liveInertial.z)}m) • Tap grid to pin anchor",
+            text = "Zone Pos (${"%.1f".format(liveInertial.x)}m, ${"%.1f".format(liveInertial.y)}m, Δz=${"%.1f".format(liveInertial.z)}m) • ${liveInertial.mobilityState.label}",
             color = TextMuted,
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
@@ -482,9 +629,6 @@ fun LiveSurveyRadarCanvas(
     }
 }
 
-/**
- * Dual-Trace Stationary Multipath Allan-Variance & Fresnel Perturbation Oscilloscope.
- */
 @Composable
 fun MultipathOscilloscopeCanvas(
     samples: List<StationarySample>,
@@ -501,7 +645,6 @@ fun MultipathOscilloscopeCanvas(
             val h = size.height
             val midY = h * 0.54f
 
-            // Oscilloscope graticule
             for (i in 1..3) {
                 val y = h * (i / 4f)
                 drawLine(Color(0x1E00E5FF), Offset(0f, y), Offset(w, y), 1f)
@@ -513,10 +656,7 @@ fun MultipathOscilloscopeCanvas(
 
             if (samples.size < 2) return@Canvas
             val n = samples.size
-
-            // Top trace: 4 Hz Connected Link RSSI (-95 dBm .. -30 dBm)
             val rssiPath = Path()
-            // Bottom trace: Fresnel Perturbation Index (0 .. 6)
             val pertPath = Path()
 
             samples.forEachIndexed { idx, s ->
@@ -552,7 +692,6 @@ fun colorForProtocol(protocol: RadioProtocol): Color = when (protocol) {
 private fun colormapFor(layer: HeatmapLayer, t: Float): Color {
     return when (layer) {
         HeatmapLayer.WALL_ATTENUATION -> {
-            // Deep Void -> Indigo -> Magenta/Coral -> Glowing Amber/Gold
             when {
                 t < 0.08f -> Color(0xFF070D18)
                 t < 0.35f -> lerpColor(Color(0xFF141E38), Color(0xFF6A1B9A), (t - 0.08f) / 0.27f)
@@ -561,7 +700,6 @@ private fun colormapFor(layer: HeatmapLayer, t: Float): Color {
             }
         }
         HeatmapLayer.GP_MEAN_SIGNAL, HeatmapLayer.SHANNON_CAPACITY -> {
-            // Viridis-inspired RF coverage ramp
             when {
                 t < 0.33f -> lerpColor(Color(0xFF121830), Color(0xFF006978), t / 0.33f)
                 t < 0.66f -> lerpColor(Color(0xFF006978), Color(0xFF00C853), (t - 0.33f) / 0.33f)
@@ -569,7 +707,6 @@ private fun colormapFor(layer: HeatmapLayer, t: Float): Color {
             }
         }
         HeatmapLayer.GP_UNCERTAINTY -> {
-            // Cool Low-Uncertainty Teal -> High-Uncertainty Active-Learning Crimson
             when {
                 t < 0.5f -> lerpColor(Color(0xFF0A1D2A), Color(0xFF5E35B1), t / 0.5f)
                 else -> lerpColor(Color(0xFF5E35B1), Color(0xFFFF5252), (t - 0.5f) / 0.5f)
